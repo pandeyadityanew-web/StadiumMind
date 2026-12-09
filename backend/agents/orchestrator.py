@@ -2,7 +2,10 @@ import os
 import json
 import logging
 from typing import Dict, List, Any, Optional
-import google.generativeai as genai
+try:
+    import google.generativeai as genai
+except ImportError:
+    genai = None
 
 # Setup logging
 logging.basicConfig(level=logging.INFO)
@@ -10,11 +13,11 @@ logger = logging.getLogger("StadiumMindAgents")
 
 # Initialize models if API key is present
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-if GEMINI_API_KEY:
+if GEMINI_API_KEY and genai is not None:
     genai.configure(api_key=GEMINI_API_KEY)
     logger.info("StadiumMind Agent System initialized with real API Key.")
 else:
-    logger.warning("No GEMINI_API_KEY found. Running in high-fidelity Simulated Agent Mode.")
+    logger.warning("No GEMINI_API_KEY or SDK found. Running in deterministic rule-based mode.")
 
 class BaseAgent:
     def __init__(self, name: str, responsibility: str):
@@ -208,7 +211,7 @@ class StadiumMindAgentSystem:
         
         if "emergency" in q_lower or "medical" in q_lower or "fire" in q_lower or "security" in q_lower or "panic" in q_lower or "lost" in q_lower:
             activated_agents = ["emergency", "crowd", "operations", "accessibility"]
-        elif "navigate" in q_lower or "seat" in q_lower or "walk" in q_lower or "where" in q_lower or "map" in q_lower:
+        elif "navigate" in q_lower or "route" in q_lower or "section" in q_lower or "seat" in q_lower or "walk" in q_lower or "where" in q_lower or "map" in q_lower:
             activated_agents = ["navigation", "accessibility", "crowd"]
         elif "sustain" in q_lower or "waste" in q_lower or "carbon" in q_lower or "recycle" in q_lower:
             activated_agents = ["sustainability", "operations"]
@@ -227,7 +230,7 @@ class StadiumMindAgentSystem:
             
         # 2. Consolidate results using Gemini (if available) or our high-fidelity compiler
         summary = ""
-        if GEMINI_API_KEY:
+        if GEMINI_API_KEY and genai is not None:
             try:
                 # Call Gemini to synthesize agent findings
                 model = genai.GenerativeModel("gemini-1.5-flash")
