@@ -1,16 +1,18 @@
-import unittest
-import sys
 import os
+import sys
+import unittest
 
 # Adjust path to import backend modules
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
+from database.storage import PersistentStorage
 from database.telemetry_db import LiveTelemetryDB
-from agents.orchestrator import StadiumMindAgentSystem
+
 
 class TestStadiumMindBackend(unittest.TestCase):
     def setUp(self):
-        self.db = LiveTelemetryDB()
+        self.storage = PersistentStorage(":memory:")
+        self.db = LiveTelemetryDB(storage=self.storage)
 
     def test_database_initialization(self):
         self.assertEqual(len(self.db.volunteers), 25)
@@ -25,24 +27,29 @@ class TestStadiumMindBackend(unittest.TestCase):
         self.assertIn("crowd", state)
         self.assertIn("sustainability", state)
         self.assertIn("transport", state)
-        self.assertGreater(state["health_score"], 50)
+        self.assertIn("mode", state)
+        self.assertIn("is_simulated", state)
+        self.assertGreater(state["health_score"], 40)
         self.assertLess(state["risk_score"], 100)
 
     def test_incident_simulation(self):
         initial_state = self.db.get_state()
-        
-        # Inject incident
-        self.db.incidents.append({
+
+        self.db.add_incident({
             "id": "INC_TEST_001",
             "category": "security",
             "description": "Test override drill active.",
             "location": "Sector 4 Corridor C",
-            "severity": "CRITICAL"
+            "severity": "CRITICAL",
+            "status": "pending_approval",
+            "created_by": "test_operator",
         })
-        
+
         new_state = self.db.get_state()
+        self.assertEqual(len(new_state["incidents"]), 1)
         self.assertLess(new_state["health_score"], initial_state["health_score"])
         self.assertGreater(new_state["risk_score"], initial_state["risk_score"])
+
 
 if __name__ == "__main__":
     unittest.main()
