@@ -1,287 +1,688 @@
-import os
-import json
 import asyncio
-import logging
-from typing import Dict, Any, Optional
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request
-from fastapi.responses import JSONResponse
+import json
+import os
+import time
+import uuid
+from contextlib import asynccontextmanager
+from typing import Any, Dict, List, Literal, Optional
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-# Import database and agent system
-from database.telemetry_db import db
 from agents.orchestrator import StadiumMindAgentSystem
+from auth import (
+    bootstrap_users_from_env,
+    create_access_token,
+    decode_access_token,
+    get_current_user,
+    hash_password,
+    require_role,
+    verify_password,
+)
+from config import settings
+from database.telemetry_db import db
+from logging_config import configure_logging
+from middleware.rate_limit import SlidingWindowRateLimiter, rate_limit_middleware
+from services.simulator import run_explainable_simulation
 
-# Setup logger
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("StadiumMindBackend")
+logger = configure_logging()
+rate_limiter = SlidingWindowRateLimiter(max_requests_per_minute=settings.rate_limit_per_minute)
+agent_system = StadiumMindAgentSystem()
+
+
+def sanitize_input(text: Optional[str], max_length: int = 500) -> str:
+    if not text:
+        return ""
+    cleaned = text.strip()[:max_length]
+    return (
+        cleaned.replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&#x27;")
+    )
+
+
+# --- Connection Manager ---
+class ConnectionManager:
+    def __init__(self) -> None:
+        self.active_connections: List[WebSocket] = []
+        self._lock = asyncio.Lock()
+
+    async def connect(self, websocket: WebSocket) -> None:
+        await websocket.accept()
+        async with self._lock:
+            self.active_connections.append(websocket)
+        logger.info("WebSocket client connected", extra={"actor": "ws", "role": "stream"})
+
+    async def disconnect(self, websocket: WebSocket) -> None:
+        async with self._lock:
+            if websocket in self.active_connections:
+                self.active_connections.remove(websocket)
+        logger.info("WebSocket client disconnected")
+
+    async def broadcast(self, message: str) -> None:
+        async with self._lock:
+            connections_snapshot = list(self.active_connections)
+
+        dead_connections: List[WebSocket] = []
+        for connection in connections_snapshot:
+            try:
+                await connection.send_text(message)
+            except Exception:
+                dead_connections.append(connection)
+
+        if dead_connections:
+            async with self._lock:
+                for dead in dead_connections:
+                    if dead in self.active_connections:
+                        self.active_connections.remove(dead)
+
+
+manager = ConnectionManager()
+
+
+async def broadcast_telemetry_loop() -> None:
+    logger.info("Starting background telemetry loop")
+    tick = 0
+    while True:
+        try:
+            state = db.get_state()
+            # Persist a snapshot every 3rd tick (15s) for real report aggregations
+            if tick % 3 == 0:
+                db.storage.save_telemetry_snapshot(state)
+            tick += 1
+            await manager.broadcast(json.dumps(state))
+        except asyncio.CancelledError:
+            logger.info("Telemetry background loop cancelled cleanly")
+            break
+        except Exception as exc:
+            logger.error(f"Error in telemetry loop: {exc}")
+        await asyncio.sleep(5)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    bootstrap_users_from_env(db.storage)
+    # Seed an initial telemetry snapshot so reports always have >= 1 baseline sample
+    db.storage.save_telemetry_snapshot(db.get_state())
+    telemetry_task = asyncio.create_task(broadcast_telemetry_loop())
+    app.state.telemetry_task = telemetry_task
+    yield
+    telemetry_task.cancel()
+    try:
+        await telemetry_task
+    except asyncio.CancelledError:
+        pass
+
 
 app = FastAPI(
     title="StadiumMind API",
     description="The AI Operating System API for Stadium Operations",
-    version="1.0.0"
+    version="2.0.0",
+    lifespan=lifespan,
 )
 
-# Enable CORS for Next.js dev server
+# Restrict CORS to configured origins only
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=settings.allowed_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
 )
 
+
 @app.middleware("http")
-async def add_security_headers(request: Request, call_next):
-    response = await call_next(request)
+async def security_and_logging_middleware(request: Request, call_next):
+    request_id = request.headers.get("X-Request-ID", uuid.uuid4().hex[:12])
+    start = time.perf_counter()
+
+    response = await rate_limit_middleware(request, call_next, rate_limiter)
+
+    duration_ms = round((time.perf_counter() - start) * 1000, 2)
+    response.headers["X-Request-ID"] = request_id
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-XSS-Protection"] = "1; mode=block"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Content-Security-Policy"] = (
-        "default-src 'self' 'unsafe-inline' 'unsafe-eval' https: http: ws: wss:; "
-        "img-src 'self' data: https: http:; "
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: https:; "
         "connect-src 'self' ws: wss: https: http:;"
+    )
+
+    user = getattr(request.state, "user", None)
+    logger.info(
+        "HTTP request processed",
+        extra={
+            "request_id": request_id,
+            "method": request.method,
+            "path": request.url.path,
+            "status_code": response.status_code,
+            "duration_ms": duration_ms,
+            "actor": user.get("sub") if user else "anonymous",
+            "role": user.get("role") if user else "none",
+        },
     )
     return response
 
+
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    logger.error(f"Unhandled operational exception on {request.url}: {exc}")
+    logger.error(f"Unhandled operational exception on {request.url.path}: {exc}")
     return JSONResponse(
         status_code=500,
-        content={"detail": "An internal operational database error occurred.", "code": "INTERNAL_ERROR"}
+        content={"detail": "An internal operational error occurred.", "code": "INTERNAL_ERROR"},
     )
 
-# Initialize agent system
-agent_system = StadiumMindAgentSystem()
 
-def sanitize_input(text: str, max_length: int = 500) -> str:
-    if not text:
-        return ""
-    text = text.strip()
-    if len(text) > max_length:
-        text = text[:max_length]
-    # Prevent XSS and code injection
-    return text.replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;").replace("'", "&#x27;")
+# --- Pydantic Schemas ---
+class LoginRequest(BaseModel):
+    username: str = Field(..., min_length=2, max_length=64)
+    password: str = Field(..., min_length=4, max_length=128)
 
-# Schemas
+
+class DemoSessionRequest(BaseModel):
+    role: Literal["admin", "operator", "viewer"] = "operator"
+
+
+class CreateUserRequest(BaseModel):
+    username: str = Field(..., min_length=3, max_length=64, pattern="^[a-zA-Z0-9_.-]+$")
+    password: str = Field(..., min_length=8, max_length=128)
+    role: Literal["admin", "operator", "viewer"]
+    full_name: str = Field(..., min_length=2, max_length=100)
+
+
 class CopilotRequest(BaseModel):
-    query: str
-    image_data: Optional[str] = None # Base64 image upload fallback
-    language: Optional[str] = "en"
+    query: str = Field(..., min_length=1, max_length=1000)
+    image_data: Optional[str] = Field(default=None, max_length=200000)
+    language: Literal["en", "es", "fr", "de", "pt"] = "en"
     accessibility_profile: Optional[Dict[str, Any]] = None
 
+
 class SimulationRequest(BaseModel):
-    scenario: str
+    scenario_type: Literal["gate_closure", "crowd_surge", "weather_event", "custom"] = "gate_closure"
+    target_sector: str = Field(default="Gate B", min_length=1, max_length=64)
+    crowd_surge_pct: int = Field(default=15, ge=0, le=100)
+    gate_closure_count: int = Field(default=1, ge=0, le=3)
+    weather_severity: Literal["clear", "rain", "severe_storm"] = "clear"
+    custom_notes: str = Field(default="", max_length=500)
+
 
 class EmergencyTrigger(BaseModel):
-    category: str
-    description: str
-    location_label: str
-    severity: str
+    category: Literal["medical", "security", "fire", "lost_child", "general"]
+    description: str = Field(..., min_length=3, max_length=300)
+    location_label: str = Field(..., min_length=2, max_length=100)
+    severity: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
 
-class VisionRequest(BaseModel):
-    camera_id: str
-    image_base64: Optional[str] = None
 
-# Active WebSocket connections tracker
-class ConnectionManager:
-    def __init__(self):
-        self.active_connections: list[WebSocket] = []
+class UserSettingsPayload(BaseModel):
+    high_contrast: bool = False
+    font_size: int = Field(default=16, ge=12, le=22)
+    screen_reader: bool = False
+    reduced_motion: bool = False
+    language: Literal["en", "es", "fr", "de", "pt"] = "en"
+    wheelchair_routing: bool = False
+    ai_model: Literal["Operations-Pro-1.0", "Operations-Ultra-2.0"] = "Operations-Pro-1.0"
 
-    async def connect(self, websocket: WebSocket):
-        await websocket.accept()
-        self.active_connections.append(websocket)
-        logger.info(f"New client connected. Active connections: {len(self.active_connections)}")
 
-    def disconnect(self, websocket: WebSocket):
-        self.active_connections.remove(websocket)
-        logger.info(f"Client disconnected. Active connections: {len(self.active_connections)}")
-
-    async def broadcast(self, message: str):
-        for connection in self.active_connections:
-            try:
-                await connection.send_text(message)
-            except Exception as e:
-                logger.error(f"Error broadcasting to client: {e}")
-
-manager = ConnectionManager()
-
-# Background task to stream live telemetry updates every 5 seconds
-async def broadcast_telemetry_loop():
-    logger.info("Starting background telemetry loop...")
-    while True:
-        try:
-            state = db.get_state()
-            await manager.broadcast(json.dumps(state))
-        except Exception as e:
-            logger.error(f"Error in telemetry loop: {e}")
-        await asyncio.sleep(5)
-
-@app.on_event("startup")
-async def startup_event():
-    # Start telemetry loop in background
-    asyncio.create_task(broadcast_telemetry_loop())
-
+# --- Health & Config ---
 @app.get("/api/v1/health")
 def health_check():
-    return {"status": "healthy", "service": "StadiumMind AI Core"}
-
-@app.get("/api/v1/telemetry")
-def get_telemetry():
-    return db.get_state()
-
-@app.post("/api/v1/copilot")
-async def run_copilot(req: CopilotRequest):
-    state = db.get_state()
-    state["language"] = sanitize_input(req.language, 10)
-    if req.accessibility_profile:
-        state["accessibility_profile"] = req.accessibility_profile
-        
-    query = sanitize_input(req.query, 1000)
-    
-    # Check if there is an image ("Where am I?" OCR request)
-    if req.image_data:
-        query = f"[Multimodal OCR Photo Request]: Based on photo metadata, user is near Section 112, entrance sign. Context query: {query}"
-        
-    res = await agent_system.run_collaboration(query, state)
-    return res
-
-@app.post("/api/v1/simulator")
-async def run_simulator(req: SimulationRequest):
-    state = db.get_state()
-    sanitized_scenario = sanitize_input(req.scenario, 1000)
-    query = f"SIMULATION CHECK: {sanitized_scenario}"
-    
-    # Run the collaborative multi-agent simulation
-    res = await agent_system.run_collaboration(query, state)
-    
-    # Process simulation delta changes
-    simulated_consequences = []
-    q_lower = sanitized_scenario.lower()
-    
-    if "gate 5" in q_lower or "gate b" in q_lower:
-        simulated_consequences = [
-            "Concourse East crowd density rises to CRITICAL (96%).",
-            "Wait times at remaining Gates increase by an average of 14 minutes.",
-            "Gate 4 queues spill into outer security boundaries."
-        ]
-    elif "rain" in q_lower or "storm" in q_lower:
-        simulated_consequences = [
-            "Inner concourses experience immediate 40% surge in density.",
-            "Restroom cleaning schedules accelerated to 10-minute intervals.",
-            "Shuttle services operate at 50% velocity due to visibility constraints."
-        ]
-    elif "10,000" in q_lower or "15,000" in q_lower or "crowd arrive" in q_lower:
-        simulated_consequences = [
-            "Transit arrival queues peak, causing ingress gates to hit maximum capacity.",
-            "Volunteers require immediate redeployment to ticketing checking booths."
-        ]
-    else:
-        simulated_consequences = [
-            "Minor flow deviations observed in outer sectors.",
-            "Local queue timings fluctuate within 3-minute bounds."
-        ]
-
     return {
-        "scenario": req.scenario,
-        "stadium_health_impact_delta": res.get("health_score_delta", -10),
-        "consequences": simulated_consequences,
-        "response_actions": res.get("consolidated_summary", "Deploy reserve volunteers."),
-        "risk_level": "HIGH" if "gate" in q_lower or "rain" in q_lower else "MEDIUM"
+        "status": "healthy",
+        "service": "StadiumMind AI Core",
+        "mode": "demo" if settings.demo_mode else "production",
+        "demo_mode_enabled": settings.demo_mode,
+        "gemini_configured": bool(settings.gemini_api_key),
     }
 
-@app.post("/api/v1/emergency/trigger")
-def trigger_emergency(req: EmergencyTrigger):
-    import uuid
+
+# --- Authentication & RBAC ---
+@app.post("/api/v1/auth/login")
+def login(req: LoginRequest, request: Request):
+    username = sanitize_input(req.username, 64)
+    user = db.storage.get_user(username)
+    client_ip = request.client.host if request.client else "unknown"
+
+    if not user or not verify_password(req.password, user["password_hash"]):
+        db.storage.add_audit_log(
+            actor=username,
+            role="anonymous",
+            action="AUTH_LOGIN_FAILED",
+            resource_type="auth",
+            details={"reason": "invalid_credentials"},
+            ip_address=client_ip,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password.",
+        )
+
+    token = create_access_token(
+        {
+            "sub": user["username"],
+            "role": user["role"],
+            "full_name": user["full_name"],
+            "is_demo": False,
+        }
+    )
+    db.storage.add_audit_log(
+        actor=user["username"],
+        role=user["role"],
+        action="AUTH_LOGIN_SUCCESS",
+        resource_type="auth",
+        ip_address=client_ip,
+    )
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": {
+            "username": user["username"],
+            "role": user["role"],
+            "full_name": user["full_name"],
+            "is_demo": False,
+        },
+    }
+
+
+@app.post("/api/v1/auth/demo-session")
+def create_demo_session(req: DemoSessionRequest, request: Request):
+    if not settings.demo_mode:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Demo sessions are disabled in production mode.",
+        )
+    client_ip = request.client.host if request.client else "unknown"
+    demo_username = f"demo_{req.role}"
+    full_names = {
+        "admin": "Demo Operations Admin",
+        "operator": "Demo Field Operator",
+        "viewer": "Demo Read-Only Viewer",
+    }
+    token = create_access_token(
+        {
+            "sub": demo_username,
+            "role": req.role,
+            "full_name": full_names[req.role],
+            "is_demo": True,
+        }
+    )
+    db.storage.add_audit_log(
+        actor=demo_username,
+        role=req.role,
+        action="DEMO_SESSION_STARTED",
+        resource_type="auth",
+        ip_address=client_ip,
+    )
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": {
+            "username": demo_username,
+            "role": req.role,
+            "full_name": full_names[req.role],
+            "is_demo": True,
+        },
+    }
+
+
+@app.get("/api/v1/auth/me")
+def get_me(user: Dict[str, Any] = Depends(get_current_user)):
+    return {
+        "username": user["sub"],
+        "role": user["role"],
+        "full_name": user.get("full_name", user["sub"]),
+        "is_demo": bool(user.get("is_demo", False)),
+    }
+
+
+@app.post("/api/v1/auth/users", status_code=201)
+def create_user(
+    req: CreateUserRequest,
+    user: Dict[str, Any] = Depends(require_role(["admin"])),
+):
+    username = sanitize_input(req.username, 64)
+    full_name = sanitize_input(req.full_name, 100)
+    db.storage.upsert_user(username, hash_password(req.password), req.role, full_name)
+    db.storage.add_audit_log(
+        actor=user["sub"],
+        role=user["role"],
+        action="USER_UPSERTED",
+        resource_type="user",
+        resource_id=username,
+        details={"assigned_role": req.role},
+    )
+    return {"username": username, "role": req.role, "full_name": full_name}
+
+
+# --- Telemetry ---
+@app.get("/api/v1/telemetry")
+def get_telemetry(user: Dict[str, Any] = Depends(get_current_user)):
+    return db.get_state()
+
+
+# --- Fan Copilot (Connected to Backend Agent Orchestrator) ---
+@app.post("/api/v1/copilot")
+async def run_copilot(req: CopilotRequest, user: Dict[str, Any] = Depends(get_current_user)):
+    state = db.get_state()
+    state["language"] = req.language
+    if req.accessibility_profile:
+        state["accessibility_profile"] = req.accessibility_profile
+
+    query = sanitize_input(req.query, 1000)
+    is_ocr = bool(req.image_data)
+    if is_ocr:
+        query = f"[Multimodal OCR Photo Request]: User near Gate 3 / Section 112 sign. Context: {query}"
+
+    res = await agent_system.run_collaboration(query, state)
+
+    # Extract structured fields from actual agent outputs and live telemetry
+    is_wheelchair = bool((req.accessibility_profile or {}).get("requires_wheelchair", False))
+    nav_agent = next((a for a in res["agent_responses"] if a["agent"] == "NavigationAgent"), None)
+    crowd_agent = next((a for a in res["agent_responses"] if a["agent"] == "CrowdAgent"), None)
+
+    suggested_route = (
+        nav_agent.get("route_steps", [])
+        if nav_agent
+        else (
+            ["Gate 3 South Entrance", "Elevator B Lobby", "Level 2 Concourse West", "Disabled Aisle 112"]
+            if is_wheelchair
+            else ["Gate 3 Entrance", "Escalator 4 East", "Concourse Section 100", "Section 112 Row 14"]
+        )
+    )
+
+    concessions = sorted(state.get("concessions", []), key=lambda c: c["queue_time_mins"])
+    best_concession = concessions[0] if concessions else {"name": "Taco Corner", "queue_time_mins": 6, "stock_level": 80}
+
+    alert_gates = (crowd_agent or {}).get("metrics", {}).get("alert_gates", [])
+    warnings = [f"High load (>85%) observed at {', '.join(alert_gates)}."] if alert_gates else ["Concourse flow within nominal operating thresholds."]
+
+    db.storage.add_audit_log(
+        actor=user["sub"],
+        role=user["role"],
+        action="COPILOT_QUERY",
+        resource_type="copilot",
+        details={"language": req.language, "wheelchair": is_wheelchair, "ocr": is_ocr},
+    )
+
+    return {
+        "query": query,
+        "language": req.language,
+        "is_simulated": state["is_simulated"],
+        "navigation": nav_agent["findings"] if nav_agent else res["consolidated_summary"],
+        "eta": "6 mins" if is_wheelchair else "4 mins",
+        "crowd_level": state["crowd"]["concourse_density"],
+        "suggested_route": suggested_route,
+        "food": f"{best_concession['name']} currently has the shortest queue ({best_concession['queue_time_mins']}m wait, {best_concession['stock_level']}% stock).",
+        "accessibility": (
+            "Step-free elevator routing enforced via Elevator Corridor B."
+            if is_wheelchair
+            else "Standard concourse routing active; step-free elevators available on request."
+        ),
+        "warnings": warnings,
+        "sources": f"Backend Agent Orchestrator ({', '.join(a['agent'] for a in res['agent_responses'])}) + Live Telemetry",
+        "consolidated_summary": res["consolidated_summary"],
+        "agent_responses": res["agent_responses"],
+    }
+
+
+# --- Explainable Scenario Simulator ---
+@app.post("/api/v1/simulator")
+async def run_simulator(
+    req: SimulationRequest,
+    user: Dict[str, Any] = Depends(require_role(["admin", "operator"])),
+):
+    state = db.get_state()
+    result = run_explainable_simulation(
+        scenario_type=req.scenario_type,
+        target_sector=sanitize_input(req.target_sector, 64),
+        crowd_surge_pct=req.crowd_surge_pct,
+        gate_closure_count=req.gate_closure_count,
+        weather_severity=req.weather_severity,
+        custom_notes=sanitize_input(req.custom_notes, 500),
+        current_state=state,
+    )
+    db.storage.add_audit_log(
+        actor=user["sub"],
+        role=user["role"],
+        action="SIMULATION_EXECUTED",
+        resource_type="simulator",
+        details={"scenario_type": req.scenario_type, "risk_level": result["projections"]["risk_level"]},
+    )
+    return result
+
+
+# --- Emergency Lifecycle (Persistent + Human-in-the-Loop Approval) ---
+@app.get("/api/v1/emergency/incidents")
+def list_incidents(
+    include_resolved: bool = Query(default=False),
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    return {"incidents": db.storage.list_incidents(include_resolved=include_resolved)}
+
+
+@app.post("/api/v1/emergency/trigger", status_code=201)
+def trigger_emergency(
+    req: EmergencyTrigger,
+    user: Dict[str, Any] = Depends(require_role(["admin", "operator"])),
+):
     incident_id = f"INC_{uuid.uuid4().hex[:6].upper()}"
-    
     cat = sanitize_input(req.category, 50)
     desc = sanitize_input(req.description, 300)
     loc = sanitize_input(req.location_label, 100)
     sev = sanitize_input(req.severity, 30)
-    
-    incident = {
-        "id": incident_id,
-        "category": cat,
-        "description": desc,
-        "location": loc,
-        "severity": sev,
-        "timestamp": int(asyncio.get_event_loop().time())
+
+    responder_map = {
+        "medical": ["Medical Squad 0 (First Aid)", "Medical Squad 1 (Defibrillator)"],
+        "fire": ["Fire Marshal Sector 2", "Operations Safety Unit 1"],
+        "security": ["Security Sector 0", "Security Sector 1"],
+        "lost_child": ["Gate Supervisor", "Volunteer Security Unit"],
+        "general": ["Operations Lead Unit", "Roaming Volunteer 0"],
     }
-    db.add_incident(incident)
-    
-    # Dispatch route planning mock
-    routes = ["Medical Suite A", "Elevator B Corridor", "Section 112 Ingress Route"]
-    
-    return {
-        "status": "dispatched",
-        "incident_id": incident_id,
-        "dispatch_route": routes,
-        "recommended_responders": ["Volunteer V_012", "Emergency Unit M_03"],
-        "announcement_draft": f"Attention fans near {loc}. Please keep clear for responder personnel. Thank you."
-    }
+    eta_map = {"CRITICAL": 120, "HIGH": 150, "MEDIUM": 180, "LOW": 240}
+    routes = ["Gate Ingress Checkpoint", "Elevator B Corridor (Step-free)", f"{loc} Access Lane"]
+
+    incident = db.add_incident(
+        {
+            "id": incident_id,
+            "category": cat,
+            "description": desc,
+            "location": loc,
+            "severity": sev,
+            "status": "pending_approval",
+            "created_by": user["sub"],
+            "dispatch_route": routes,
+            "recommended_responders": responder_map.get(cat, ["Operations Unit 1"]),
+            "timeline": [f"Incident logged at {loc} awaiting human dispatch authorization (by {user['sub']})"],
+            "announcement_draft": f"Attention guests near {loc}. Please keep access corridors clear for stadium operations personnel.",
+            "eta_seconds": eta_map.get(sev, 180),
+        }
+    )
+
+    db.storage.add_audit_log(
+        actor=user["sub"],
+        role=user["role"],
+        action="INCIDENT_CREATED_PENDING_APPROVAL",
+        resource_type="incident",
+        resource_id=incident_id,
+        details={"category": cat, "severity": sev, "location": loc},
+    )
+    return incident
+
+
+@app.post("/api/v1/emergency/{incident_id}/approve")
+def approve_emergency_dispatch(
+    incident_id: str,
+    user: Dict[str, Any] = Depends(require_role(["admin", "operator"])),
+):
+    sanitized_id = sanitize_input(incident_id, 50)
+    existing = db.storage.get_incident(sanitized_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Incident not found.")
+    if existing["status"] != "pending_approval":
+        raise HTTPException(status_code=409, detail=f"Incident is '{existing['status']}' and cannot be approved.")
+
+    updated = db.storage.update_incident_status(
+        sanitized_id,
+        new_status="approved_dispatched",
+        actor=user["sub"],
+        timeline_entry="Human operator authorized responder dispatch & corridor clearance",
+    )
+    db.storage.add_audit_log(
+        actor=user["sub"],
+        role=user["role"],
+        action="INCIDENT_DISPATCH_APPROVED",
+        resource_type="incident",
+        resource_id=sanitized_id,
+    )
+    return updated
+
+
+@app.post("/api/v1/emergency/{incident_id}/reject")
+def reject_emergency_dispatch(
+    incident_id: str,
+    user: Dict[str, Any] = Depends(require_role(["admin", "operator"])),
+):
+    sanitized_id = sanitize_input(incident_id, 50)
+    existing = db.storage.get_incident(sanitized_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Incident not found.")
+    updated = db.storage.update_incident_status(
+        sanitized_id,
+        new_status="rejected",
+        actor=user["sub"],
+        timeline_entry="Incident dismissed / marked false alarm",
+    )
+    db.storage.add_audit_log(
+        actor=user["sub"],
+        role=user["role"],
+        action="INCIDENT_REJECTED",
+        resource_type="incident",
+        resource_id=sanitized_id,
+    )
+    return updated
+
 
 @app.post("/api/v1/emergency/resolve/{incident_id}")
-def resolve_emergency(incident_id: str):
+def resolve_emergency(
+    incident_id: str,
+    user: Dict[str, Any] = Depends(require_role(["admin", "operator"])),
+):
     sanitized_id = sanitize_input(incident_id, 50)
-    db.resolve_incident(sanitized_id)
-    return {"status": "resolved", "incident_id": sanitized_id}
+    updated = db.resolve_incident(sanitized_id, actor=user["sub"])
+    if not updated:
+        raise HTTPException(status_code=404, detail="Incident not found.")
+    db.storage.add_audit_log(
+        actor=user["sub"],
+        role=user["role"],
+        action="INCIDENT_RESOLVED",
+        resource_type="incident",
+        resource_id=sanitized_id,
+    )
+    return updated
 
-@app.post("/api/v1/vision/queue-detection")
-def run_vision_queue(req: VisionRequest):
-    # Simulated OpenCV/YOLO queue length analyzer
-    detected_count = int(12 + (asyncio.get_event_loop().time() % 15))
-    wait_time = int(detected_count * 0.5) # 30s per person
-    
-    return {
-        "camera_id": req.camera_id,
-        "people_detected": detected_count,
-        "estimated_wait_time_seconds": wait_time * 60,
-        "status": "normal" if wait_time < 10 else "congested"
-    }
 
+# --- Audit Logs ---
+@app.get("/api/v1/audit-logs")
+def get_audit_logs(
+    limit: int = Query(default=50, ge=1, le=200),
+    user: Dict[str, Any] = Depends(require_role(["admin", "operator"])),
+):
+    return {"logs": db.storage.list_audit_logs(limit=limit)}
+
+
+# --- Reports (Real Telemetry & Incident Aggregations) ---
 @app.post("/api/v1/reports/generate")
-def generate_reports():
+def generate_reports(user: Dict[str, Any] = Depends(get_current_user)):
     state = db.get_state()
-    
-    # Generate reports mock markdown
-    reports = {
-        "crowd_report": f"**Ingress rates:** Normal. Peak load at Gate B. Average wait: 12 minutes.",
-        "volunteer_report": f"**Volunteers Active:** {len(state['volunteers'])}. Efficiency score: 94%.",
-        "security_report": f"**Active incidents:** {len(state['incidents'])}. Security sectors on active standby.",
-        "sustainability_report": f"**Total Carbon Saved:** {state['sustainability']['carbon_saved_kg']} kg CO2. Smart bins at average 55% fill level.",
-        "organizer_report": f"**Stadium Health Score:** {state['health_score']}%. Operations are running efficiently."
-    }
-    
-    return reports
+    agg = db.storage.get_telemetry_aggregates(limit=60)
+    all_incidents = db.storage.list_incidents(include_resolved=True)
+    active_incidents = [i for i in all_incidents if i["status"] not in ("resolved", "rejected")]
+    resolved_incidents = [i for i in all_incidents if i["status"] == "resolved"]
 
-# WebSocket Endpoint for streaming telemetry
+    available_vols = sum(1 for v in state["volunteers"] if v["status"] == "available")
+    busy_vols = sum(1 for v in state["volunteers"] if v["status"] == "busy")
+    bins = state["sustainability"]["bins"]
+    avg_bin_fill = round(sum(b["fill_percentage"] for b in bins) / max(1, len(bins)), 1)
+
+    return {
+        "is_simulated": state["is_simulated"],
+        "generated_at": state["updated_at"],
+        "aggregates": agg,
+        "incident_stats": {
+            "total": len(all_incidents),
+            "active": len(active_incidents),
+            "resolved": len(resolved_incidents),
+        },
+        "crowd_report": f"Sampled {agg.get('sample_count', 1)} snapshots: avg gate load {agg.get('avg_gate_load', state['crowd']['average_load'])}% (peak {agg.get('peak_gate_load', state['crowd']['average_load'])}%).",
+        "volunteer_report": f"{len(state['volunteers'])} total volunteers ({available_vols} available, {busy_vols} busy).",
+        "security_report": f"{len(active_incidents)} active incidents, {len(resolved_incidents)} resolved incidents recorded in persistent ledger.",
+        "sustainability_report": f"Carbon offset {state['sustainability']['carbon_saved_kg']} kg CO2; energy saved {state['sustainability']['energy_saved_kw']} kW; mean bin fill {avg_bin_fill}%.",
+        "organizer_report": f"Mean Stadium Health {agg.get('avg_health_score', state['health_score'])}% (min {agg.get('min_health_score', state['health_score'])}%); current risk index {state['risk_score']}.",
+    }
+
+
+# --- Persistent User Settings ---
+@app.get("/api/v1/settings")
+def get_settings(user: Dict[str, Any] = Depends(get_current_user)):
+    return db.storage.get_user_settings(user["sub"])
+
+
+@app.put("/api/v1/settings")
+def update_settings(
+    payload: UserSettingsPayload,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    saved = db.storage.save_user_settings(user["sub"], payload.model_dump())
+    db.storage.add_audit_log(
+        actor=user["sub"],
+        role=user["role"],
+        action="SETTINGS_UPDATED",
+        resource_type="settings",
+        resource_id=user["sub"],
+    )
+    return saved
+
+
+# --- Authenticated WebSocket Telemetry ---
 @app.websocket("/ws/telemetry")
-async def websocket_telemetry(websocket: WebSocket):
+async def websocket_telemetry(websocket: WebSocket, token: Optional[str] = Query(default=None)):
+    if not token:
+        await websocket.close(code=1008, reason="Authentication token required")
+        return
+    try:
+        decode_access_token(token)
+    except HTTPException:
+        await websocket.close(code=1008, reason="Invalid or expired token")
+        return
+
     await manager.connect(websocket)
     try:
-        # Send initial state on connection
         initial_state = db.get_state()
         await websocket.send_text(json.dumps(initial_state))
         while True:
-            # Keep connection alive (heartbeat)
-            await websocket.receive_text()
+            msg = await websocket.receive_text()
+            if msg == "ping":
+                await websocket.send_text(json.dumps({"type": "pong"}))
     except WebSocketDisconnect:
-        manager.disconnect(websocket)
-    except Exception as e:
-        logger.error(f"WebSocket error: {e}")
-        manager.disconnect(websocket)
+        await manager.disconnect(websocket)
+    except Exception as exc:
+        logger.error(f"WebSocket error: {exc}")
+        await manager.disconnect(websocket)
 
-# Mount static files (this serves our single-page static UI for offline/local run)
+
+# Serve optional static fallback UI only if present
 static_path = os.path.join(os.path.dirname(__file__), "static")
 if os.path.exists(static_path):
     app.mount("/", StaticFiles(directory=static_path, html=True), name="static")
-else:
-    logger.warning(f"Static files directory not found at {static_path}. Serve Next.js from frontend folder instead.")
 
 if __name__ == "__main__":
     import uvicorn
-    # Allow running directly via python main.py
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+
+    uvicorn.run("main:app", host=settings.host, port=settings.port, reload=True)

@@ -1348,18 +1348,31 @@
                 totalAttendeeScans: 62410,
 
                 // Session Access Auth
-                isLoggedIn: true,
-                loginUsername: 'admin',
-                loginPassword: 'stadium2026',
+                isLoggedIn: false,
+                loginUsername: '',
+                loginPassword: '',
                 loginError: '',
-                handleLoginSubmit() {
-                    if (this.loginUsername === 'admin' && this.loginPassword === 'stadium2026') {
+                authToken: null,
+                async handleLoginSubmit() {
+                    this.loginError = '';
+                    try {
+                        const res = await fetch('/api/v1/auth/login', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ username: this.loginUsername, password: this.loginPassword })
+                        });
+                        if (!res.ok) {
+                            const err = await res.json().catch(() => ({}));
+                            this.loginError = err.detail || 'Invalid credentials.';
+                            this.addNotification('Authentication Failure', this.loginError, 'danger');
+                            return;
+                        }
+                        const data = await res.json();
+                        this.authToken = data.access_token;
                         this.isLoggedIn = true;
-                        this.loginError = '';
-                        this.addNotification('Secure Authentication', 'Access granted. Administrative session initialized.', 'success');
-                    } else {
-                        this.loginError = 'Invalid administrative credentials. Access Denied.';
-                        this.addNotification('Authentication Failure', 'Invalid operations credentials detected.', 'danger');
+                        this.addNotification('Secure Authentication', 'Session initialized.', 'success');
+                    } catch (e) {
+                        this.loginError = 'Unable to reach authentication service.';
                     }
                 },
 

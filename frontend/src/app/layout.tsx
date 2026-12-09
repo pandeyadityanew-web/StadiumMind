@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
 import { Inter, Outfit } from "next/font/google";
 import "./globals.css";
+import { AuthProvider } from "@/context/AuthContext";
+import { TelemetryProvider } from "@/context/TelemetryContext";
 
 const inter = Inter({
   subsets: ["latin"],
@@ -25,7 +27,9 @@ export default function RootLayout({
   return (
     <html lang="en" className="dark">
       <body className={`${inter.variable} ${outfit.variable} antialiased text-[#F0F6FC] bg-[#0D1117]`}>
-        {children}
+        <AuthProvider>
+          <TelemetryProvider>{children}</TelemetryProvider>
+        </AuthProvider>
       </body>
     </html>
   );

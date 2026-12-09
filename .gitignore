@@ -18,3 +18,10 @@ build/
 # OS
 .DS_Store
 Thumbs.db
+
+# Runtime data & test artifacts
+backend/data/
+*.db
+frontend/test-results/
+frontend/playwright-report/
+*.tsbuildinfo
