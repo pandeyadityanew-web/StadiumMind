@@ -123,7 +123,7 @@ export default function HomeLanding() {
             <p className="text-xs text-neutral-400 font-light leading-relaxed">
               Live coordinate map tracking responder coordinates, volunteer shifts, medical standby feeds, and crowd density indexes.
             </p>
-            <Link href="/dashboard" className="text-xs text-neonGreen font-semibold group-hover:underline block pt-1">
+            <Link href="/digital-twin" className="text-xs text-neonGreen font-semibold group-hover:underline block pt-1">
               Explore Live Map layers &rarr;
             </Link>
           </div>
