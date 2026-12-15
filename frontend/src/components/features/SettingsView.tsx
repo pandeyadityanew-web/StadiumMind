@@ -43,23 +43,33 @@ export function SettingsView() {
     }
   };
 
+  const isViewer = user?.role === "viewer";
+
   return (
     <div className="max-w-4xl mx-auto space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-xl sm:text-2xl font-outfit font-bold text-white">Settings &amp; Audit Ledger</h1>
-          <p className="text-xs text-neutral-400">Persisted per-operator preferences and system audit trail</p>
+          <p className="text-xs text-slate-400">Persisted per-operator preferences and system audit trail</p>
         </div>
         <button
           type="button"
           onClick={handleSave}
-          disabled={saving}
-          className="self-start sm:self-auto px-5 py-2.5 bg-neonCyan hover:bg-cyan-400 text-obsidian font-extrabold rounded-xl text-xs font-outfit flex items-center gap-2 disabled:opacity-50"
+          disabled={saving || isViewer}
+          className="self-start sm:self-auto px-5 py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-xl text-xs font-outfit flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           <Save className="w-3.5 h-3.5" aria-hidden="true" />
-          {saving ? "Saving..." : "Save Settings"}
+          {saving ? "Saving..." : isViewer ? "Read-Only (Viewer)" : "Save Settings"}
         </button>
       </div>
+
+      {isViewer && (
+        <AlertBanner
+          severity="info"
+          title="Viewer Read-Only Mode"
+          message="Demo Viewer accounts can inspect platform configuration and accessibility settings, while persistent backend writes and audit logs are restricted to Operator and Admin roles."
+        />
+      )}
 
       {error && <AlertBanner severity="error" title="Save Failed" message={error} />}
 

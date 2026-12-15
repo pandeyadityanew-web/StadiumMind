@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: stadiummind-api
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    healthCheckPath: /health
+    disk:
+      name: stadiummind-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DEMO_MODE
+        value: "true"
+      - key: STADIUMMIND_JWT_SECRET
+        generateValue: true
+      - key: STADIUMMIND_DB_PATH
+        value: /var/data/stadiummind.db
+      - key: ALLOWED_ORIGINS
+        value: https://stadium-mind-ruby.vercel.app,http://localhost:3000
+      - key: RATE_LIMIT_PER_MINUTE
+        value: "120"

@@ -4,22 +4,25 @@ import os
 import time
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from agents.orchestrator import StadiumMindAgentSystem
 from auth import (
+    DEMO_VIEWER_EMAIL,
     bootstrap_users_from_env,
     create_access_token,
     decode_access_token,
     get_current_user,
     hash_password,
     require_role,
+    seed_demo_viewer,
     verify_password,
 )
 from config import settings
@@ -106,6 +109,7 @@ async def broadcast_telemetry_loop() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     bootstrap_users_from_env(db.storage)
+    seed_demo_viewer(db.storage)
     # Seed an initial telemetry snapshot so reports always have >= 1 baseline sample
     db.storage.save_telemetry_snapshot(db.get_state())
     telemetry_task = asyncio.create_task(broadcast_telemetry_loop())
@@ -183,12 +187,15 @@ async def global_exception_handler(request: Request, exc: Exception):
 
 # --- Pydantic Schemas ---
 class LoginRequest(BaseModel):
-    username: str = Field(..., min_length=2, max_length=64)
+    email: Optional[str] = Field(default=None, min_length=2, max_length=128)
+    username: Optional[str] = Field(default=None, min_length=2, max_length=128)
     password: str = Field(..., min_length=4, max_length=128)
 
-
-class DemoSessionRequest(BaseModel):
-    role: Literal["admin", "operator", "viewer"] = "operator"
+    @model_validator(mode="after")
+    def require_identifier(self):
+        if not (self.email or self.username):
+            raise ValueError("Either email or username must be provided.")
+        return self
 
 
 class CreateUserRequest(BaseModel):
@@ -232,27 +239,47 @@ class UserSettingsPayload(BaseModel):
 
 
 # --- Health & Config ---
-@app.get("/api/v1/health")
-def health_check():
+def _health_payload() -> Dict[str, Any]:
+    db_ok = True
+    try:
+        db.storage.count_users()
+    except Exception:
+        db_ok = False
     return {
-        "status": "healthy",
+        "status": "healthy" if db_ok else "degraded",
         "service": "StadiumMind AI Core",
         "mode": "demo" if settings.demo_mode else "production",
         "demo_mode_enabled": settings.demo_mode,
         "gemini_configured": bool(settings.gemini_api_key),
+        "database": "connected" if db_ok else "error",
+        "websocket_clients": len(manager.active_connections),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+
+
+@app.get("/health")
+def root_health_check():
+    return _health_payload()
+
+
+@app.get("/api/v1/health")
+def health_check():
+    return _health_payload()
 
 
 # --- Authentication & RBAC ---
 @app.post("/api/v1/auth/login")
 def login(req: LoginRequest, request: Request):
-    username = sanitize_input(req.username, 64)
-    user = db.storage.get_user(username)
+    identifier = sanitize_input(req.email or req.username or "", 128).lower()
+    user = db.storage.get_user(identifier)
+    if user is None and (req.email or req.username):
+        # Preserve case-sensitive match if an existing username was created with mixed case
+        user = db.storage.get_user(sanitize_input(req.email or req.username or "", 128))
     client_ip = request.client.host if request.client else "unknown"
 
     if not user or not verify_password(req.password, user["password_hash"]):
         db.storage.add_audit_log(
-            actor=username,
+            actor=identifier,
             role="anonymous",
             action="AUTH_LOGIN_FAILED",
             resource_type="auth",
@@ -261,7 +288,14 @@ def login(req: LoginRequest, request: Request):
         )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid username or password.",
+            detail="Invalid email/username or password.",
+        )
+
+    is_demo_account = bool(settings.demo_mode and user["username"] == DEMO_VIEWER_EMAIL)
+    if user["username"] == DEMO_VIEWER_EMAIL and not settings.demo_mode:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Demo viewer account is disabled in production mode.",
         )
 
     token = create_access_token(
@@ -269,7 +303,7 @@ def login(req: LoginRequest, request: Request):
             "sub": user["username"],
             "role": user["role"],
             "full_name": user["full_name"],
-            "is_demo": False,
+            "is_demo": is_demo_account,
         }
     )
     db.storage.add_audit_log(
@@ -277,6 +311,7 @@ def login(req: LoginRequest, request: Request):
         role=user["role"],
         action="AUTH_LOGIN_SUCCESS",
         resource_type="auth",
+        details={"is_demo": is_demo_account},
         ip_address=client_ip,
     )
     return {
@@ -286,48 +321,7 @@ def login(req: LoginRequest, request: Request):
             "username": user["username"],
             "role": user["role"],
             "full_name": user["full_name"],
-            "is_demo": False,
-        },
-    }
-
-
-@app.post("/api/v1/auth/demo-session")
-def create_demo_session(req: DemoSessionRequest, request: Request):
-    if not settings.demo_mode:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Demo sessions are disabled in production mode.",
-        )
-    client_ip = request.client.host if request.client else "unknown"
-    demo_username = f"demo_{req.role}"
-    full_names = {
-        "admin": "Demo Operations Admin",
-        "operator": "Demo Field Operator",
-        "viewer": "Demo Read-Only Viewer",
-    }
-    token = create_access_token(
-        {
-            "sub": demo_username,
-            "role": req.role,
-            "full_name": full_names[req.role],
-            "is_demo": True,
-        }
-    )
-    db.storage.add_audit_log(
-        actor=demo_username,
-        role=req.role,
-        action="DEMO_SESSION_STARTED",
-        resource_type="auth",
-        ip_address=client_ip,
-    )
-    return {
-        "access_token": token,
-        "token_type": "bearer",
-        "user": {
-            "username": demo_username,
-            "role": req.role,
-            "full_name": full_names[req.role],
-            "is_demo": True,
+            "is_demo": is_demo_account,
         },
     }
 

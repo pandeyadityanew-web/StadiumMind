@@ -37,7 +37,7 @@ class SlidingWindowRateLimiter:
 
 async def rate_limit_middleware(request: Request, call_next, limiter: SlidingWindowRateLimiter):
     # Skip rate limiting for health checks and WebSocket upgrades
-    if request.url.path in ("/api/v1/health", "/ws/telemetry"):
+    if request.url.path in ("/health", "/api/v1/health", "/ws/telemetry"):
         return await call_next(request)
 
     client_ip = request.client.host if request.client else "unknown"
