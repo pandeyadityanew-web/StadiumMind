@@ -3,8 +3,11 @@
 @tailwind utilities;
 
 :root {
-  --background: #050505;
-  --foreground: #F0F6FC;
+  --background: #070b12;
+  --surface: #0d1320;
+  --surface-elevated: #11192a;
+  --foreground: #f1f5f9;
+  --accent: #3b82f6;
 }
 
 body {
@@ -19,18 +22,18 @@ body {
 }
 
 .glass-card {
-  background: rgba(17, 17, 17, 0.7);
-  backdrop-filter: blur(20px);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.5);
+  background: linear-gradient(180deg, rgba(17, 25, 42, 0.88) 0%, rgba(11, 17, 30, 0.92) 100%);
+  backdrop-filter: blur(16px);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  box-shadow: 0 4px 24px -4px rgba(0, 0, 0, 0.45);
 }
 
 .glow-cyan {
-  box-shadow: 0 0 25px rgba(0, 229, 255, 0.15);
+  box-shadow: 0 0 24px rgba(59, 130, 246, 0.14);
 }
 
 .glow-red {
-  box-shadow: 0 0 25px rgba(239, 68, 68, 0.2);
+  box-shadow: 0 0 24px rgba(239, 68, 68, 0.18);
 }
 
 /* Custom scrollbar */
@@ -39,14 +42,14 @@ body {
   height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: #050505;
+  background: #070b12;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.1);
+  background: rgba(148, 163, 184, 0.2);
   border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.2);
+  background: rgba(148, 163, 184, 0.35);
 }
 
 @keyframes dash {
