@@ -1,4 +1,4 @@
-import { API_BASE_URL } from "./config";
+import { API_BASE_URL, getApiConfigurationError } from "./config";
 
 export class ApiError extends Error {
   status: number;
@@ -30,9 +30,9 @@ export function setStoredToken(token: string | null): void {
 
 export async function apiFetch<T>(
   path: string,
-  options: RequestInit & { token?: string | null } = {}
+  options: RequestInit & { token?: string | null; timeoutMs?: number } = {}
 ): Promise<T> {
-  const { token, headers, ...rest } = options;
+  const { token, headers, timeoutMs = 8000, ...rest } = options;
   const authToken = token !== undefined ? token : getStoredToken();
 
   const mergedHeaders = new Headers(headers);
@@ -43,10 +43,37 @@ export async function apiFetch<T>(
     mergedHeaders.set("Authorization", `Bearer ${authToken}`);
   }
 
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    ...rest,
-    headers: mergedHeaders,
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      ...rest,
+      headers: mergedHeaders,
+      signal: rest.signal || controller.signal,
+    });
+  } catch (err) {
+    clearTimeout(timer);
+    const configErr = getApiConfigurationError();
+    if (configErr) {
+      throw new ApiError(configErr, 0, "MISCONFIGURED_API_URL");
+    }
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new ApiError(
+        `Request to ${API_BASE_URL}${path} timed out after ${timeoutMs / 1000}s.`,
+        0,
+        "TIMEOUT"
+      );
+    }
+    throw new ApiError(
+      `Unable to connect to backend at ${API_BASE_URL}. Verify the FastAPI server is running and CORS allows this origin.`,
+      0,
+      "NETWORK_ERROR"
+    );
+  } finally {
+    clearTimeout(timer);
+  }
 
   if (!response.ok) {
     let detail = `Request failed with status ${response.status}`;
