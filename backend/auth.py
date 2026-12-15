@@ -83,6 +83,28 @@ def decode_access_token(token: str) -> Dict[str, Any]:
         ) from exc
 
 
+DEMO_VIEWER_EMAIL = "viewer@stadiummind.demo"
+DEMO_VIEWER_PASSWORD = "StadiumView2026!"
+
+
+def seed_demo_viewer(storage: PersistentStorage) -> None:
+    """
+    Seed the public read-only Viewer demo account ONLY when DEMO_MODE=true.
+    Idempotent: does not overwrite or duplicate if already present.
+    Never seeds admin or operator accounts.
+    """
+    if not settings.demo_mode:
+        return
+    existing = storage.get_user(DEMO_VIEWER_EMAIL)
+    if existing is None:
+        storage.upsert_user(
+            username=DEMO_VIEWER_EMAIL,
+            password_hash=hash_password(DEMO_VIEWER_PASSWORD),
+            role="viewer",
+            full_name="StadiumMind Demo Viewer",
+        )
+
+
 def bootstrap_users_from_env(storage: PersistentStorage) -> None:
     """Seed initial admin/operator accounts only from environment variables (never hardcoded)."""
     if settings.bootstrap_admin_user and settings.bootstrap_admin_password:
